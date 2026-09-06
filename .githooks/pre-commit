@@ -1,0 +1,31 @@
+#!/bin/sh
+# ==============================================================================
+# Alano Tools — Pre-commit Hook de Bloqueio de Binários e Artefatos de Build
+# ==============================================================================
+# Diretriz Sagrada (AGENTS.md):
+# Binários e pacotes compilados pertencem ao GitHub Releases ou Supabase Storage.
+# O Git rastreia unicamente código-fonte, metadados, vetores e documentação.
+# ==============================================================================
+
+PROHIBITED_EXTENSIONS="zip|exe|msi|dmg|pkg|app|dll|dylib|so|ofx|aex|pdb|obj|recipe|tlog"
+
+staged_files=$(git diff --cached --name-only | grep -E "\.(${PROHIBITED_EXTENSIONS})$|\/(node_modules|target)\/")
+
+if [ -n "$staged_files" ]; then
+    echo "================================================================================"
+    echo "⛔ BLOQUEIO DE SEGURANÇA: TENTATIVA DE COMMITAR BINÁRIOS / ARTEFATOS NO GIT!"
+    echo "================================================================================"
+    echo "Os seguintes arquivos proibidos foram encontrados na área de staging:"
+    echo "$staged_files"
+    echo ""
+    echo "Binários compilados e arquivos compactados pertencem exclusivamente ao GitHub"
+    echo "Releases ou Supabase Storage, nunca à árvore do Git."
+    echo ""
+    echo "Para corrigir:"
+    echo "  git reset HEAD <arquivo>"
+    echo "  git rm --cached <arquivo>"
+    echo "================================================================================"
+    exit 1
+fi
+
+exit 0
