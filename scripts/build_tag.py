@@ -63,6 +63,16 @@ def detect_platform_and_arch():
 
 def detect_product_name(repo_root):
     """Infere o nome/slug do produto baseado no diretório ou manifest.json."""
+    base = os.path.basename(repo_root)
+    if "plugin" in base or "link" in base:
+        return "alano-link"
+    if "launcher" in base:
+        return "alano-tools-launcher"
+    if "admin" in base:
+        return "alano-tools-admin"
+    if "dashboard" in base or "web" in base:
+        return "alano-tools-web-dashboard"
+
     manifest_candidates = [
         os.path.join(repo_root, "manifest.json"),
         os.path.join(repo_root, "package.json"),
@@ -78,14 +88,7 @@ def detect_product_name(repo_root):
                         return name.lower().replace("_", "-")
             except Exception:
                 pass
-    
-    base = os.path.basename(repo_root)
-    if "plugin" in base or "link" in base:
-        return "alano-link"
-    if "launcher" in base:
-        return "alano-tools-launcher"
-    if "admin" in base:
-        return "alano-tools-admin"
+
     return base
 
 def fetch_and_get_all_build_tags():
@@ -226,8 +229,7 @@ def cmd_publish(tag, archive_file, description):
             "gh", "release", "create", tag, archive_file,
             "--prerelease",
             "--title", f"{product} {tag} [{plat.upper()} {arch.upper()}]",
-            "--notes", release_notes,
-            "--clobber"
+            "--notes", release_notes
         ]
         try:
             subprocess.run(gh_cmd, cwd=repo_root, check=True)
@@ -236,6 +238,98 @@ def cmd_publish(tag, archive_file, description):
             log(f"Aviso: Não foi possível anexar o asset via gh release: {e}", "WARN")
     else:
         log("Aviso: 'gh CLI' não encontrado no PATH. A tag Git foi enviada ao GitHub com sucesso.", "WARN")
+
+    # 3. Sincronização automática com a tabela product_versions do Supabase (Canal Nightly)
+    sync_build_to_supabase(product, tag, plat, description)
+
+def sync_build_to_supabase(product, tag, plat, description):
+    """Sincroniza automaticamente a nova build publicada com a tabela product_versions do Supabase."""
+    supabase_url = os.environ.get("SUPABASE_URL")
+    supabase_key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
+
+    if not supabase_url or not supabase_key:
+        repo_root = get_repo_root()
+        candidates = [
+            os.path.join(repo_root, ".env"),
+            os.path.join(repo_root, "..", "alano-tools-database", ".env"),
+            os.path.join(repo_root, "alano-tools-database", ".env"),
+            os.path.join(repo_root, "..", "alano-tools-admin", ".env"),
+            os.path.join(repo_root, "alano-tools-admin", ".env"),
+        ]
+        for c in candidates:
+            if os.path.isfile(c):
+                try:
+                    with open(c, "r", encoding="utf-8") as f:
+                        for line in f:
+                            line = line.strip()
+                            if line and not line.startswith("#") and "=" in line:
+                                k, v = line.split("=", 1)
+                                k = k.strip()
+                                v = v.strip().strip("'\"")
+                                if k == "SUPABASE_URL" and not supabase_url:
+                                    supabase_url = v
+                                elif k == "SUPABASE_SERVICE_ROLE_KEY" and not supabase_key:
+                                    supabase_key = v
+                except Exception:
+                    pass
+            if supabase_url and supabase_key:
+                break
+
+    if not supabase_url or not supabase_key:
+        log("Aviso: SUPABASE_URL ou SUPABASE_SERVICE_ROLE_KEY não encontrados. Sincronização com Supabase ignorada.", "WARN")
+        return
+
+    log(f"Sincronizando build '{tag}' [{plat}] com o Supabase DB (Canal Nightly)...", "STEP")
+    payload = {
+        "product_slug": product,
+        "version": tag,
+        "channel": "nightly",
+        "platform": plat,
+        "download_url": f"{supabase_url}/functions/v1/download-release?slug={product}&version={tag}&platform={plat}",
+        "changelog": description,
+        "is_mandatory": False,
+        "is_active": True,
+        "min_launcher_version": "1.0.0"
+    }
+
+    import urllib.request
+    import urllib.error
+    import ssl
+
+    endpoint = f"{supabase_url}/rest/v1/product_versions"
+    data_bytes = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        endpoint,
+        data=data_bytes,
+        headers={
+            "apikey": supabase_key,
+            "Authorization": f"Bearer {supabase_key}",
+            "Content-Type": "application/json",
+            "Prefer": "resolution=merge-duplicates"
+        },
+        method="POST"
+    )
+
+    try:
+        try:
+            ctx = ssl.create_default_context()
+            resp = urllib.request.urlopen(req, context=ctx, timeout=10)
+        except (ssl.SSLError, urllib.error.URLError):
+            ctx = ssl._create_unverified_context()
+            resp = urllib.request.urlopen(req, context=ctx, timeout=10)
+
+        with resp:
+            if resp.status in (200, 201, 204):
+                log(f"Build '{tag}' registrada com sucesso no Supabase! (Canal: Nightly, Plataforma: {plat})", "SUCCESS")
+            else:
+                log(f"Aviso ao registrar no Supabase: HTTP {resp.status}", "WARN")
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")
+        log(f"Aviso ao registrar no Supabase: HTTP {e.code} - {body}", "WARN")
+    except Exception as e:
+        log(f"Aviso: Erro ao conectar com Supabase REST API: {e}", "WARN")
+
+
 
 def cmd_install_hooks():
     """Instala o hook de segurança pré-commit de bloqueio de binários."""
